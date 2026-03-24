@@ -4,9 +4,12 @@ FastAPI Application — Script Intelligence & Risk Analysis System
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+import os
 from dotenv import load_dotenv
 
-load_dotenv()
+# Explicitly load backend/.env
+env_path = os.path.join(os.path.dirname(__file__), ".env")
+load_dotenv(env_path)
 
 app = FastAPI(
     title="Script Intelligence API",
@@ -25,7 +28,9 @@ app.add_middleware(
 
 # Register API routes
 from .api.routes import router as api_router
+from .api.auth import router as auth_router
 app.include_router(api_router)
+app.include_router(auth_router)
 
 
 @app.get("/")

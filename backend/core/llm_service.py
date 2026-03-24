@@ -1,5 +1,5 @@
 """
-LLM Integration Module (Google Gemini)
+LLM Integration Module (Groq - LLaMA)
 - Used ONLY for narrative insights, not core logic
 - Structured prompts for scene-level and overall analysis
 """
@@ -12,21 +12,25 @@ from dotenv import load_dotenv
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-# Lazy-load the model to avoid import errors when key is missing
-_model = None
+# Lazy-load the client to avoid errors when key is missing
+_client = None
 
 
-def _get_model():
-    global _model
-    if _model is None:
-        import google.generativeai as genai
-        api_key = os.getenv("GEMINI_API_KEY")
-        if not api_key:
-            logger.warning("GEMINI_API_KEY not set — LLM insights will be unavailable")
-            return None
-        genai.configure(api_key=api_key)
-        _model = genai.GenerativeModel("gemini-2.0-flash")
-    return _model
+def _get_client():
+    global _client
+    if _client is not None:
+        return _client
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        logger.warning("GROQ_API_KEY not set — LLM insights will be unavailable")
+        return None
+    try:
+        from groq import AsyncGroq
+        _client = AsyncGroq(api_key=api_key)
+    except Exception as e:
+        logger.error(f"Failed to initialise Groq client: {e}")
+        return None
+    return _client
 
 
 SCENE_INSIGHT_PROMPT = """You are a film production advisor. Analyze this scene and provide insights.
@@ -93,9 +97,9 @@ def _safe_parse_json(text: str) -> dict:
 
 
 async def generate_scene_insight(scene: dict) -> dict:
-    """Generate LLM insight for a single scene."""
-    model = _get_model()
-    if model is None:
+    """Generate LLM insight for a single scene using Groq."""
+    client = _get_client()
+    if client is None:
         return _fallback_scene_insight(scene)
 
     try:
@@ -113,17 +117,22 @@ async def generate_scene_insight(scene: dict) -> dict:
             budget=scene.get("budget", 0),
             excerpt=scene.get("body", "")[:500],
         )
-        response = model.generate_content(prompt)
-        return _safe_parse_json(response.text)
+        
+        response = await client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": prompt}],
+            response_format={ "type": "json_object" }
+        )
+        return _safe_parse_json(response.choices[0].message.content)
     except Exception as e:
         logger.error(f"LLM scene insight error: {e}")
         return _fallback_scene_insight(scene)
 
 
 async def generate_overall_insight(analysis: dict) -> dict:
-    """Generate LLM insight for the full script analysis."""
-    model = _get_model()
-    if model is None:
+    """Generate LLM insight for the full script analysis using Groq."""
+    client = _get_client()
+    if client is None:
         return _fallback_overall_insight(analysis)
 
     try:
@@ -133,7 +142,6 @@ async def generate_overall_insight(analysis: dict) -> dict:
             f"  - Scene #{s['scene_number']}: {s['heading']} (Risk: {s['risk_score']}, Budget: ${s['budget']:,})"
             for s in sorted_risky
         )
-        # Feature frequency
         freq = {}
         for s in scenes:
             for feat, present in s["features"].items():
@@ -151,11 +159,56 @@ async def generate_overall_insight(analysis: dict) -> dict:
             top_risky=top_risky,
             feature_freq=feature_freq or "  None",
         )
-        response = model.generate_content(prompt)
-        return _safe_parse_json(response.text)
+        
+        response = await client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": prompt}],
+            response_format={ "type": "json_object" }
+        )
+        return _safe_parse_json(response.choices[0].message.content)
     except Exception as e:
         logger.error(f"LLM overall insight error: {e}")
         return _fallback_overall_insight(analysis)
+
+
+async def chat_with_script(analysis: dict, messages: list, selected_scene_id: int = None) -> str:
+    """Send a chat message to Groq with script context."""
+    client = _get_client()
+    if client is None:
+        return "I'm sorry, but Groq is not configured. Please add your GROQ_API_KEY to the backend/.env file."
+
+    # Build context string for the System Prompt
+    context = f"Script Title: {analysis.get('script_title', 'Untitled')}\n"
+    context += f"Total Budget: ${analysis.get('total_budget', 0):,}\n"
+    
+    if selected_scene_id:
+        scene = next((s for s in analysis.get('scenes', []) if s['scene_number'] == selected_scene_id), None)
+        if scene:
+            context += f"\nCurrently focusing on Scene #{scene['scene_number']}: {scene['heading']}\n"
+            context += f"Risk Score: {scene['risk_score']}/100\n"
+            context += f"Budget: ${scene['budget']:,}\n"
+            context += f"Characters: {', '.join(scene.get('characters', []))}\n"
+            context += f"Excerpt: {scene.get('body', '')[:800]}\n"
+
+    system_prompt = "You are an expert film production assistant. You are helping the user analyze a script breakdown and cost/risk estimates. Use the provided context to answer their questions. Keep answers concise and helpful.\n\nContext:\n" + context
+
+    # Convert generic UI messages to OpenAI format
+    gpt_messages = [{"role": "system", "content": system_prompt}]
+    
+    for m in messages:
+        # Map frontend "model" role to OpenAI "assistant" role
+        role = "assistant" if m["role"] == "model" else "user"
+        gpt_messages.append({"role": role, "content": m["content"]})
+
+    try:
+        response = await client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=gpt_messages
+        )
+        return response.choices[0].message.content
+    except Exception as e:
+        logger.error(f"LLM chat error: {e}")
+        return f"Sorry, Groq returned an error: {e}"
 
 
 def _fallback_scene_insight(scene: dict) -> dict:
@@ -164,8 +217,7 @@ def _fallback_scene_insight(scene: dict) -> dict:
     risk = scene.get("risk_score", 0)
     difficulty = "Easy" if risk < 30 else "Medium" if risk < 50 else "Hard" if risk < 70 else "Extreme"
     return {
-        "summary": f"Scene #{scene['scene_number']} at {scene.get('location', 'unknown location')}. "
-                   f"Features: {', '.join(active) or 'standard setup'}.",
+        "summary": f"Scene #{scene['scene_number']} at {scene.get('location', 'unknown location')}. Features: {', '.join(active) or 'standard setup'}.",
         "top_risks": [{"risk": f, "mitigation": f"Plan for {f} requirements"} for f in active[:3]],
         "cost_optimizations": ["Consider combining with adjacent scenes at same location"],
         "difficulty": difficulty,
